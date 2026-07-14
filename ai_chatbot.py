@@ -1,10 +1,14 @@
 #화경변수 .env파일의 openai api key의 값을 읽어오는 모듈 사용
-from dotenv import load_dotenv
-load_dotenv()
+# from dotenv import load_dotenv
+# load_dotenv()
 
 from openai import OpenAI
 import streamlit as st
-client = OpenAI()
+
+# api키 읽어오기 streamlit cloud의 secret에 저장한 변수
+if "OPENAI_API_KEY" in st.secrets:
+    api_key= st.secrets['OPENAI_API_KEY']
+client = OpenAI(api_key=api_key)
 
 #사용자: '질문'을 파라미터로 받아 OPENAI API로 응답한 글씨를 리턴해주는 기능함수 만들기
 def get_ai_response(question):
@@ -98,3 +102,10 @@ if question:
     #streamlit cloud접속 및(github계정 로그인)
     #new app 버튼을 클릭후 fithub저장소를 선택
     #그러면 자동으로 배포노딘다. 일주수정 가능
+
+    #외부 모듈을 사용했다면 에러가 발생
+    # 직접 설피는 안되나 특정 이름의 문서를 주면 이를 기반으로 자동 설치
+    # 파이썬의 모듈 목록중에 저장해놓은 문서 requirements.txt를 만들고 시행
+    #외부 api키를 사용한다면 에러 발생 .env파일이 업로드 도면 안되어서
+    # streamlit cloud에서 배포된 프로젝트마다 사용한 인증키나 비밀번호 같은 정보들을
+    # 설정해 놓을 수 있는 기능이 제공된다.
