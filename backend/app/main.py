@@ -4,8 +4,10 @@ import hashlib
 import hmac
 import json
 import ast
+import logging
 import math
 import operator
+import re
 import secrets
 import sqlite3
 from datetime import datetime, timezone
@@ -30,14 +32,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "study_helper.db"
 UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 CHROMA_DIR = BASE_DIR / "data" / "chroma"
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # Resolve the environment file from the backend project directory rather
+    # than the process working directory.  This keeps the API key available
+    # when Uvicorn is launched by a desktop task runner or another directory.
+    model_config = SettingsConfigDict(env_file=BASE_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
 
     openai_api_key: str | None = None
     openai_model: str = "gpt-5-mini"
     openai_embedding_model: str = "text-embedding-3-small"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
 
 settings = Settings()
@@ -58,9 +65,14 @@ CHAT_PROMPT = ChatPromptTemplate.from_messages(
 
 app = FastAPI(title="스터디메이트 API", version="0.2.0")
 
+def parse_cors_origins(value: str) -> list[str]:
+    origins = [origin.strip().rstrip("/") for origin in value.split(",") if origin.strip()]
+    return [origin for origin in origins if origin != "*"]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=parse_cors_origins(settings.cors_origins),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -163,6 +175,34 @@ class MistakeCreate(BaseModel):
 
 ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".py"}
 MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_FILENAME_LENGTH = 120
+
+
+def sanitize_upload_filename(filename: str | None) -> str:
+    candidate = Path((filename or "").replace("\\", "/")).name
+    if not candidate or candidate in {".", ".."}:
+        raise HTTPException(status_code=400, detail="파일 이름을 확인해 주세요.")
+    if len(candidate) > MAX_FILENAME_LENGTH:
+        raise HTTPException(status_code=400, detail="파일 이름은 120자 이하로 입력해 주세요.")
+    if any(ord(character) < 32 for character in candidate):
+        raise HTTPException(status_code=400, detail="파일 이름에 사용할 수 없는 문자가 있습니다.")
+
+    extension = Path(candidate).suffix.lower()
+    if extension not in ALLOWED_DOCUMENT_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="PDF, TXT, MD, PY 파일만 업로드할 수 있습니다.")
+
+    safe_name = re.sub(r"[^0-9A-Za-z가-힣._() -]", "_", candidate).strip(" .")
+    if not safe_name or safe_name in {".", ".."} or Path(safe_name).suffix.lower() != extension:
+        raise HTTPException(status_code=400, detail="파일 이름을 확인해 주세요.")
+    return safe_name
+
+
+def ensure_within_directory(path: Path, directory: Path) -> Path:
+    resolved_path = path.resolve()
+    resolved_directory = directory.resolve()
+    if resolved_path.parent != resolved_directory:
+        raise HTTPException(status_code=400, detail="파일 저장 경로가 올바르지 않습니다.")
+    return resolved_path
 
 
 def message_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -572,6 +612,26 @@ async def generate_quiz(payload: QuizRequest) -> QuizResponse:
     return result
 
 
+@app.post("/chats/{chat_id}/quiz", response_model=QuizResponse)
+async def generate_review_quiz(
+    chat_id: int,
+    payload: QuizRequest,
+    authorization: str | None = Header(default=None),
+) -> QuizResponse:
+    user = get_current_user(authorization)
+    get_review_chat(chat_id, user["id"])
+    context, _ = retrieve_review_context(user["id"], chat_id, payload.topic.strip())
+    chain = build_quiz_chain()
+    result = await chain.ainvoke(
+        {
+            "topic": payload.topic,
+            "count": payload.count,
+            "context": context or payload.context or "(참고 자료 없음)",
+        }
+    )
+    return result
+
+
 @app.post("/tools/preview", response_model=PreviewResponse)
 async def generate_preview(payload: PreviewRequest) -> PreviewResponse:
     chain = build_preview_chain()
@@ -593,8 +653,9 @@ async def web_search(payload: WebSearchRequest) -> WebSearchResponse:
                 "핵심만 설명하고, 답변에 사용한 출처를 남겨 주세요.\n\n질문: " + payload.query.strip()
             ),
         )
-    except Exception as error:
-        raise HTTPException(status_code=502, detail=f"웹 검색 중 오류가 발생했습니다: {error}") from error
+    except Exception:
+        logger.exception("web search failed")
+        raise HTTPException(status_code=502, detail="웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
     answer = (response.output_text or "").strip()
     if not answer:
         raise HTTPException(status_code=502, detail="웹 검색 결과가 비어 있습니다.")
@@ -606,8 +667,8 @@ async def calculator(payload: CalculatorRequest) -> CalculatorResponse:
     expression = payload.expression.strip()
     try:
         result = calculate_expression(expression)
-    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError) as error:
-        raise HTTPException(status_code=400, detail=f"계산할 수 없는 수식입니다: {error}") from error
+    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError):
+        raise HTTPException(status_code=400, detail="계산할 수 없는 수식입니다. 지원되는 연산자를 확인해 주세요.")
     return CalculatorResponse(expression=expression, result=result)
 
 
@@ -693,8 +754,9 @@ async def guest_message_stream(payload: GuestMessageCreate) -> StreamingResponse
                 yield sse_event({"type": "error", "message": "AI가 빈 응답을 반환했습니다."})
             else:
                 yield sse_event({"type": "done", "assistant_message": {"role": "assistant", "content": content}})
-        except Exception as error:
-            yield sse_event({"type": "error", "message": f"AI 응답 중 오류가 발생했습니다: {error}"})
+        except Exception:
+            logger.exception("guest streaming response failed")
+            yield sse_event({"type": "error", "message": "AI 응답 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -729,8 +791,9 @@ async def add_stream_message(chat_id: int, payload: MessageCreate, authorization
                 return
             result = persist_chat_exchange(chat_id, payload.content, assistant_content, sources)
             yield sse_event({"type": "done", **result})
-        except Exception as error:
-            yield sse_event({"type": "error", "message": f"AI 응답 중 오류가 발생했습니다: {error}"})
+        except Exception:
+            logger.exception("chat streaming response failed: chat_id=%s", chat_id)
+            yield sse_event({"type": "error", "message": "AI 응답 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -888,7 +951,7 @@ async def upload_documents(
     uploaded: list[dict[str, Any]] = []
 
     for upload in files:
-        original_name = Path(upload.filename or "").name
+        original_name = sanitize_upload_filename(upload.filename)
         extension = Path(original_name).suffix.lower()
         if not original_name or extension not in ALLOWED_DOCUMENT_EXTENSIONS:
             raise HTTPException(status_code=400, detail="PDF, TXT, MD, PY 파일만 업로드할 수 있습니다.")
@@ -896,7 +959,7 @@ async def upload_documents(
         if len(content) > MAX_FILE_SIZE:
             raise HTTPException(status_code=413, detail="파일 하나의 크기는 10MB 이하만 가능합니다.")
 
-        stored_path = target_dir / f"{secrets.token_hex(8)}_{original_name}"
+        stored_path = ensure_within_directory(target_dir / f"{secrets.token_hex(8)}_{original_name}", target_dir)
         stored_path.write_bytes(content)
         try:
             source_documents = load_file_documents(stored_path)
@@ -906,9 +969,10 @@ async def upload_documents(
             ids = [f"{user['id']}_{chat_id}_{secrets.token_hex(8)}_{index}" for index in range(len(chunks))]
             if chunks:
                 vector_store.add_documents(chunks, ids=ids)
-        except Exception as error:
+        except Exception:
             stored_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail=f"{original_name} 처리 중 오류가 발생했습니다: {error}") from error
+            logger.exception("document processing failed: chat_id=%s filename=%s", chat_id, original_name)
+            raise HTTPException(status_code=400, detail="파일 처리 중 오류가 발생했습니다. 파일 형식이나 내용을 확인해 주세요.")
 
         with connect_db() as connection:
             cursor = connection.execute(
