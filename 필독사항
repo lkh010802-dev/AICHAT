@@ -1,0 +1,12 @@
+반드시 재설치해야 하는 것
+backend/.venv/없으면 백엔드 Python 실행 파일을 찾지 못합니다.
+집에서 실행:
+
+cd backend
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+frontend/node_modules/없으면 Vite 실행이 안 됩니다.
+집에서 실행:
+
+cd frontend
+npm install

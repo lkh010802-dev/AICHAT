@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8001';
+const GUEST_STORAGE_KEY = 'study_guest_chats_v1';
+const MAX_GUEST_CHATS = 20;
+const MAX_MESSAGES_PER_GUEST_CHAT = 80;
 
 const tools = [
   { id: 'preview', label: '예습', icon: '✦' },
@@ -12,8 +15,41 @@ const tools = [
 
 const welcomeMessage = {
   role: 'assistant',
-  content: '안녕하세요! 오늘 공부할 내용을 알려주시면 예습, 복습, 퀴즈까지 함께 도와드릴게요.',
+  content: '안녕하세요! 저는 여러분의 공부를 함께 정리하는 스터디메이트 선생님이에요. 🌱\n\n지금 배우는 내용이나 막힌 코드를 보내주시면 원인부터 차근차근 살펴보고, 다음에 배우면 좋은 내용까지 제안해 드릴게요. 예습·복습·퀴즈·오답노트도 편하게 사용해 보세요.',
 };
+
+function InlineMessageText({ text }) {
+  const parts = String(text || '').split(/(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`)/g).filter(Boolean);
+  return <>{parts.map((part, index) => {
+    if (/^\*\*[^*]+\*\*$/.test(part) || /^__[^_]+__$/.test(part)) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (/^`[^`]+`$/.test(part)) return <code key={index}>{part.slice(1, -1)}</code>;
+    return <Fragment key={index}>{part}</Fragment>;
+  })}</>;
+}
+
+function FormattedMessage({ content }) {
+  const blocks = String(content || '').split(/\n{2,}/).map((block) => block.trim()).filter(Boolean);
+  return <div className="formatted-message">{blocks.map((block, blockIndex) => {
+    const lines = block.split('\n').map((line) => line.trim()).filter(Boolean);
+    const unordered = lines.length > 0 && lines.every((line) => /^[-*•]\s+/.test(line));
+    const ordered = lines.length > 0 && lines.every((line) => /^\d+[.)]\s+/.test(line));
+    if (unordered || ordered) {
+      const List = unordered ? 'ul' : 'ol';
+      return <List key={`list-${blockIndex}`}>{lines.map((line, lineIndex) => <li key={`${blockIndex}-${lineIndex}`}><InlineMessageText text={line.replace(unordered ? /^[-*•]\s+/ : /^\d+[.)]\s+/, '')} /></li>)}</List>;
+    }
+    if (block.startsWith('```')) {
+      return <pre key={`code-${blockIndex}`}><code>{block.replace(/^```[\w-]*\n?/, '').replace(/```$/, '').trim()}</code></pre>;
+    }
+    const heading = lines[0]?.match(/^(#{1,3})\s+(.+)$/);
+    const boldHeading = /^\*\*[^*]+\*\*$/.test(lines[0] || '') || /^__[^_]+__$/.test(lines[0] || '');
+    if (heading || boldHeading) {
+      const title = heading ? heading[2] : lines[0].slice(2, -2);
+      const remainder = lines.slice(1);
+      return <div className="message-section" key={`heading-${blockIndex}`}><h3 className="message-heading"><InlineMessageText text={title} /></h3>{remainder.length > 0 && <p>{remainder.map((line, lineIndex) => <Fragment key={`${blockIndex}-remainder-${lineIndex}`}>{lineIndex > 0 && <br />}{<InlineMessageText text={line} />}</Fragment>)}</p>}</div>;
+    }
+    return <p key={`paragraph-${blockIndex}`}>{lines.map((line, lineIndex) => <Fragment key={`${blockIndex}-${lineIndex}`}>{lineIndex > 0 && <br />}{<InlineMessageText text={line} />}</Fragment>)}</p>;
+  })}</div>;
+}
 
 async function request(path, options = {}, token = null) {
   const isMultipart = typeof FormData !== 'undefined' && options.body instanceof FormData;
@@ -73,7 +109,14 @@ function App() {
   const [token, setToken] = useState(() => localStorage.getItem('study_token'));
   const [user, setUser] = useState(null);
   const [chats, setChats] = useState([]);
-  const [guestChats, setGuestChats] = useState([]);
+  const [guestChats, setGuestChats] = useState(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(GUEST_STORAGE_KEY) || '[]');
+      return Array.isArray(stored) ? stored : [];
+    } catch {
+      return [];
+    }
+  });
   const [activeChatId, setActiveChatId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [guestMessages, setGuestMessages] = useState([welcomeMessage]);
@@ -126,6 +169,19 @@ function App() {
     }, 8000);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  useEffect(() => {
+    if (user) return;
+    try {
+      const compactChats = guestChats.slice(0, MAX_GUEST_CHATS).map((chat) => ({
+        ...chat,
+        messages: (chat.messages || []).slice(-MAX_MESSAGES_PER_GUEST_CHAT),
+      }));
+      localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(compactChats));
+    } catch {
+      // Storage quota errors should not interrupt chatting as a guest.
+    }
+  }, [guestChats, user]);
 
   const clearNotice = () => {
     setNotice(null);
@@ -450,8 +506,11 @@ function App() {
       window.alert('로그인 후 오답노트를 사용할 수 있습니다.');
       return;
     }
-    const selectedIndex = quizAnswers[questionIndex];
-    if (selectedIndex === undefined || selectedIndex === question.answer_index) return;
+    const answerValue = quizAnswers[questionIndex];
+    const isShortAnswer = question.question_type === 'short_answer';
+    if (answerValue === undefined || (isShortAnswer ? !String(answerValue).trim() : answerValue === question.answer_index)) return;
+    const userAnswer = isShortAnswer ? String(answerValue).trim() : question.options[answerValue];
+    const correctAnswer = isShortAnswer ? (question.answer || '모범 답안을 확인할 수 없습니다.') : question.options[question.answer_index];
     clearNotice();
     try {
       const saved = await request('/mistakes', {
@@ -459,8 +518,8 @@ function App() {
         body: JSON.stringify({
           topic: quizTopic.trim() || quizData?.title || '오늘의 퀴즈',
           question: question.question,
-          user_answer: question.options[selectedIndex],
-          correct_answer: question.options[question.answer_index],
+          user_answer: userAnswer,
+          correct_answer: correctAnswer,
           explanation: question.explanation,
         }),
       }, token);
@@ -479,6 +538,24 @@ function App() {
     } catch (error) {
       showError(error, () => deleteMistake(mistakeId));
     }
+  };
+
+  const handleComposerKeyDown = (event) => {
+    if (event.key !== 'Enter' || event.isComposing || event.nativeEvent?.isComposing) return;
+    event.preventDefault();
+    if (event.ctrlKey) {
+      const input = event.currentTarget;
+      const start = input.selectionStart ?? message.length;
+      const end = input.selectionEnd ?? start;
+      const nextMessage = `${message.slice(0, start)}\n${message.slice(end)}`;
+      setMessage(nextMessage);
+      window.requestAnimationFrame(() => {
+        input.selectionStart = start + 1;
+        input.selectionEnd = start + 1;
+      });
+      return;
+    }
+    if (!busy) sendMessage(event);
   };
 
   const sendMessage = async (event, retryContent = null) => {
@@ -503,7 +580,7 @@ function App() {
         const hadActiveChat = Boolean(activeChatId);
         const guestId = activeChatId || `guest-${Date.now()}`;
         const nextUser = { id: `${streamId}-user`, role: 'user', content };
-        const history = guestMessages.slice(-20);
+        const history = guestMessages.slice(-12);
         setActiveChatId(guestId);
         setGuestMessages((current) => [...current, nextUser, { id: streamId, role: 'assistant', content: '' }]);
         const reply = await streamRequest('/guest/message/stream', { content, history }, null, (delta) => {
@@ -576,7 +653,7 @@ function App() {
         <div className={`content-area ${activeTool === 'chat' ? 'is-chat' : 'is-tool'}`}>
           {activeTool === 'preview' && previewData && <div className="tool-quick-actions"><span>예습 내용을 확인했나요? 바로 퀴즈로 점검해 보세요.</span><button type="button" onClick={() => openQuizFromTopic(previewTopic || previewData.title)}>이 주제로 퀴즈 만들기</button></div>}
           {activeTool === 'review' && documents.length > 0 && <div className="tool-quick-actions"><span>연결된 수업자료에서 핵심 내용을 뽑아 퀴즈를 만들어 보세요.</span><button type="button" onClick={() => openQuizFromTopic(documents.map((document) => document.filename).join(', ') + ' 핵심 내용', activeChatId)}>자료 기반 퀴즈</button></div>}
-          {activeTool === 'preview' && <section className="preview-card"><div className="preview-heading"><div><strong>예습 도우미</strong><span>배우기 전에 필요한 개념과 학습 순서를 정리해 드립니다.</span></div><span className="preview-badge">AI 학습 설계</span></div><form className="preview-form" onSubmit={generatePreview}><input value={previewTopic} onChange={(event) => setPreviewTopic(event.target.value)} placeholder="예: 파이썬 객체지향 프로그래밍" /><select value={previewLevel} onChange={(event) => setPreviewLevel(event.target.value)}><option>초급</option><option>중급</option><option>고급</option></select><button disabled={previewLoading}>{previewLoading ? '정리 중...' : '예습 시작'}</button></form>{previewData && <div className="preview-result"><h2>{previewData.title}</h2><p className="preview-overview">{previewData.overview}</p><div className="preview-columns"><div><h3>먼저 알면 좋은 것</h3><ul>{previewData.prerequisites.map((item) => <li key={item}>{item}</li>)}</ul></div><div><h3>핵심 개념</h3><ul>{previewData.key_points.map((item) => <li key={item}>{item}</li>)}</ul></div></div><div className="preview-plan"><h3>추천 학습 순서</h3><ol>{previewData.study_plan.map((item) => <li key={item}>{item}</li>)}</ol></div></div>}</section>}
+          {activeTool === 'preview' && <section className="preview-card"><div className="preview-heading"><div><strong>예습 도우미</strong><span>배우기 전에 필요한 개념과 학습 순서를 정리해 드립니다.</span></div><span className="preview-badge">AI 학습 설계</span></div><form className="preview-form" onSubmit={generatePreview}><input value={previewTopic} onChange={(event) => setPreviewTopic(event.target.value)} placeholder="예: 파이썬 객체지향 프로그래밍 또는 지금까지 배운 내용" /><select value={previewLevel} onChange={(event) => setPreviewLevel(event.target.value)}><option>초급</option><option>중급</option><option>고급</option></select><button disabled={previewLoading}>{previewLoading ? '정리 중...' : '예습 시작'}</button></form>{previewData && <div className="preview-result"><h2>{previewData.title}</h2><p className="preview-overview">{previewData.overview}</p><div className="preview-columns"><div><h3>먼저 알면 좋은 것</h3><ul>{previewData.prerequisites.map((item) => <li key={item}>{item}</li>)}</ul></div><div><h3>핵심 개념</h3><ul>{previewData.key_points.map((item) => <li key={item}>{item}</li>)}</ul></div></div><div className="preview-plan"><h3>추천 학습 순서</h3><ol>{previewData.study_plan.map((item) => <li key={item}>{item}</li>)}</ol></div>{previewData.next_topics?.length > 0 && <div className="preview-next-topics"><h3>다음에 배울 후보</h3><p>원하는 방향을 고르면 그 주제부터 함께 시작할게요.</p><div>{previewData.next_topics.map((item) => <button type="button" key={item} onClick={() => { setPreviewTopic(item); setQuizTopic(item); }}>{item}</button>)}</div></div>}{previewData.teacher_tip && <div className="preview-teacher-tip">💡 {previewData.teacher_tip}</div>}</div>}</section>}
 
           {activeTool === 'materials' && <section className="materials-card"><div className="materials-heading"><div><strong>자료실</strong><span>복습방에 등록한 수업자료를 한곳에서 확인합니다.</span></div><span className="materials-badge">내 자료</span></div>{!user ? <div className="materials-empty">로그인하면 복습 자료가 안전하게 저장되고 자료실에서 다시 확인할 수 있습니다.</div> : loadingAllDocuments ? <div className="materials-empty">자료를 불러오는 중...</div> : allDocuments.length === 0 ? <div className="materials-empty">아직 등록한 자료가 없습니다. 복습 메뉴에서 PDF, TXT, MD, PY 파일을 첨부해 보세요.</div> : <div className="materials-list">{allDocuments.map((document) => <article className="material-item" key={document.id}><div className="material-icon">{document.filename.toLowerCase().endsWith('.py') ? 'PY' : document.filename.toLowerCase().endsWith('.pdf') ? 'PDF' : 'TXT'}</div><div className="material-info"><strong>{document.filename}</strong><span>{document.chat_title} · {document.chunk_count}개 검색 단위</span></div><button onClick={() => { const chat = chats.find((item) => item.id === document.chat_id); if (chat) openChat(chat); }}>복습방 열기</button></article>)}</div>}</section>}
 
@@ -584,12 +661,19 @@ function App() {
 
           {activeTool === 'quiz' && (
             <section className="quiz-card">
-              <div className="quiz-heading"><div><strong>오늘의 퀴즈</strong><span>공부할 주제를 입력하면 5문제를 만들어 드립니다.</span></div><span className="quiz-badge">Structured Output</span></div>
+              <div className="quiz-heading"><div><strong>오늘의 퀴즈</strong><span>객관식과 서술형을 섞어 5문제를 만들어 드립니다.</span></div><span className="quiz-badge">Structured Output</span></div>
               <form className="quiz-form" onSubmit={generateQuiz}><input value={quizTopic} onChange={(event) => setQuizTopic(event.target.value)} placeholder="예: 파이썬 함수와 매개변수" /><button disabled={quizLoading}>{quizLoading ? '생성 중...' : '퀴즈 생성'}</button></form>
-              {quizData && <div className="quiz-list"><div className="quiz-result-title"><strong>{quizData.title}</strong><span>{Object.keys(quizAnswers).length > 0 ? `${quizData.questions.filter((question, index) => quizAnswers[index] === question.answer_index).length} / ${quizData.questions.length} 정답` : '문제를 풀어보세요'}</span></div>
-                {quizData.questions.map((question, questionIndex) => <article className="quiz-question" key={`${question.question}-${questionIndex}`}><strong>{questionIndex + 1}. {question.question}</strong><div className="quiz-options">{question.options.map((option, optionIndex) => { const selected = quizAnswers[questionIndex] === optionIndex; const answered = quizAnswers[questionIndex] !== undefined; const correct = optionIndex === question.answer_index; return <button type="button" key={option} className={`${selected ? 'is-selected' : ''} ${answered && correct ? 'is-correct' : ''}`} onClick={() => setQuizAnswers((current) => ({ ...current, [questionIndex]: optionIndex }))}>{option}</button>; })}</div>
-                  {quizAnswers[questionIndex] !== undefined && <div className="quiz-explanation"><strong>{quizAnswers[questionIndex] === question.answer_index ? '정답입니다.' : `정답: ${question.options[question.answer_index]}`}</strong><span>{question.explanation}</span>{quizAnswers[questionIndex] !== question.answer_index && (user ? (savedMistakes[questionIndex] ? <small className="mistake-saved">오답노트에 저장했습니다.</small> : <button type="button" className="mistake-save-button" onClick={() => saveMistake(question, questionIndex)}>오답노트에 저장</button>) : <small className="mistake-saved">로그인 후 저장할 수 있습니다.</small>)}</div>}
-                </article>)}
+              {quizData && <div className="quiz-list"><div className="quiz-result-title"><strong>{quizData.title}</strong><span>{Object.keys(quizAnswers).length > 0 ? `${quizData.questions.filter((question, index) => question.question_type === 'short_answer' ? Boolean(quizAnswers[index]) : quizAnswers[index] === question.answer_index).length} / ${quizData.questions.length} 확인` : '문제를 풀어보세요'}</span></div>
+                {quizData.questions.map((question, questionIndex) => {
+                  const isShortAnswer = question.question_type === 'short_answer';
+                  const answered = quizAnswers[questionIndex] !== undefined;
+                  const selectedIndex = quizAnswers[questionIndex];
+                  const correct = !isShortAnswer && selectedIndex === question.answer_index;
+                  return <article className="quiz-question" key={`${question.question}-${questionIndex}`}><div className="quiz-question-label"><span>{isShortAnswer ? '서술형' : '객관식'}</span><strong>{questionIndex + 1}. {question.question}</strong></div>
+                    {isShortAnswer ? <div className="quiz-short-answer"><textarea value={selectedIndex || ''} onChange={(event) => setQuizAnswers((current) => ({ ...current, [questionIndex]: event.target.value }))} placeholder="내 말로 답을 작성해 보세요." rows="3" /><span>답을 작성하면 모범 답안과 비교할 수 있습니다.</span></div> : <div className="quiz-options">{question.options.map((option, optionIndex) => { const selected = selectedIndex === optionIndex; const optionCorrect = answered && optionIndex === question.answer_index; return <button type="button" key={option} className={`${selected ? 'is-selected' : ''} ${optionCorrect ? 'is-correct' : ''}`} onClick={() => setQuizAnswers((current) => ({ ...current, [questionIndex]: optionIndex }))}>{option}</button>; })}</div>}
+                    {answered && <div className="quiz-explanation"><strong>{isShortAnswer ? '모범 답안을 확인해 보세요.' : correct ? '정답입니다. 잘 이해했어요! 🎉' : `정답: ${question.options[question.answer_index]}`}</strong>{isShortAnswer && <span className="quiz-model-answer">모범 답안: {question.answer}</span>}<span>{question.explanation}</span>{(!correct || isShortAnswer) && (user ? (savedMistakes[questionIndex] ? <small className="mistake-saved">오답노트에 저장했습니다.</small> : <button type="button" className="mistake-save-button" onClick={() => saveMistake(question, questionIndex)}>오답노트에 저장</button>) : <small className="mistake-saved">로그인 후 저장할 수 있습니다.</small>)}</div>}
+                  </article>;
+                })}
               </div>}
             </section>
           )}
@@ -604,13 +688,12 @@ function App() {
             {(displayMessages.length ? displayMessages : [welcomeMessage]).map((item, index) => (
               <div className={`message-row ${item.role === 'user' ? 'user-row' : 'assistant-row'}`} key={`${item.role}-${index}`}>
                 {item.role === 'assistant' && <div className="assistant-badge">✦</div>}
-                <div className={`message-bubble ${item.role === 'user' ? 'user-bubble' : 'assistant-bubble'}`}><div className="message-meta">{item.role === 'assistant' ? '스터디메이트' : '나'} <span>{index === 0 ? '지금' : ''}</span></div>{item.content ? <p>{item.content}</p> : busy && item.role === 'assistant' ? <p className="typing-indicator" aria-label="답변 생성 중"><span />답변을 준비하고 있습니다...</p> : null}{item.sources?.length > 0 && <div className="sources-list"><strong>참고 출처</strong>{item.sources.map((source, sourceIndex) => <span key={`${source.filename}-${sourceIndex}`}>▧ {source.filename}{source.page ? ` · ${source.page}페이지` : ''}</span>)}</div>}{item.role === 'assistant' && item.content && <div className="message-actions"><button type="button" onClick={() => copyMessage(item.content, item.id || `assistant-${index}`)}>{copiedMessageId === (item.id || `assistant-${index}`) ? '복사됨' : '복사'}</button><button type="button" onClick={() => speakMessage(item.content, item.id || `assistant-${index}`)}>{speakingMessageId === (item.id || `assistant-${index}`) ? '중지' : '🔊 듣기'}</button></div>}{index === 0 && item.role === 'assistant' && <div className="suggestion-box"><strong>추천 시작</strong><span>수업자료를 첨부하거나 궁금한 내용을 질문해 보세요.</span></div>}</div>
+                <div className={`message-bubble ${item.role === 'user' ? 'user-bubble' : 'assistant-bubble'}`}><div className="message-meta">{item.role === 'assistant' ? '스터디메이트' : '나'} <span>{index === 0 ? '지금' : ''}</span></div>{item.content ? <FormattedMessage content={item.content} /> : busy && item.role === 'assistant' ? <p className="typing-indicator" aria-label="답변 생성 중"><span />답변을 준비하고 있습니다...</p> : null}{item.sources?.length > 0 && <div className="sources-list"><strong>참고 출처</strong>{item.sources.map((source, sourceIndex) => <span key={`${source.filename}-${sourceIndex}`}>▧ {source.filename}{source.page ? ` · ${source.page}페이지` : ''}</span>)}</div>}{item.role === 'assistant' && item.content && <div className="message-actions"><button type="button" onClick={() => copyMessage(item.content, item.id || `assistant-${index}`)}>{copiedMessageId === (item.id || `assistant-${index}`) ? '복사됨' : '복사'}</button><button type="button" onClick={() => speakMessage(item.content, item.id || `assistant-${index}`)}>{speakingMessageId === (item.id || `assistant-${index}`) ? '중지' : '🔊 듣기'}</button></div>}{index === 0 && item.role === 'assistant' && <div className="suggestion-box"><strong>추천 시작</strong><span>수업자료를 첨부하거나 궁금한 내용을 질문해 보세요.</span></div>}</div>
               </div>
             ))}
           </section>
 
-          <div className="suggestions" aria-label="추천 질문">{['파이썬 리스트를 쉽게 설명해줘', '이 자료를 요약해줘', '오늘 복습 퀴즈를 만들어줘'].map((item) => <button key={item} onClick={() => setMessage(item)}>{item} <span>›</span></button>)}</div>
-          <form className="composer" onSubmit={sendMessage} aria-busy={busy}><textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder="메시지를 입력하세요..." rows="1" disabled={busy} /><div className="composer-actions"><input id="documents-input" className="hidden-file-input" type="file" multiple accept=".pdf,.txt,.md,.py" onChange={uploadFiles} disabled={busy || uploading} /><button type="button" className="attach-button" onClick={() => document.getElementById('documents-input')?.click()} disabled={busy || uploading}>⌕ <span>{uploading ? '파일 처리 중...' : '파일 첨부'}</span></button><span className="composer-hint">{user ? '로그인 상태: 대화가 저장됩니다.' : '게스트 대화는 새로고침하면 초기화됩니다.'}</span><button type="submit" className="send-button" aria-label="보내기" disabled={busy}>{busy ? <span className="send-spinner" aria-hidden="true" /> : '➤'}</button></div></form>
+          <form className="composer" onSubmit={sendMessage} aria-busy={busy}><textarea value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={handleComposerKeyDown} placeholder="메시지를 입력하세요... (Enter 전송 · Ctrl+Enter 줄바꿈)" rows="1" disabled={busy} /><div className="composer-actions"><input id="documents-input" className="hidden-file-input" type="file" multiple accept=".pdf,.txt,.md,.py" onChange={uploadFiles} disabled={busy || uploading} /><button type="button" className="attach-button" onClick={() => document.getElementById('documents-input')?.click()} disabled={busy || uploading}>⌕ <span>{uploading ? '파일 처리 중...' : '파일 첨부'}</span></button><span className="composer-hint">{user ? '로그인 상태: 대화가 저장됩니다.' : '게스트 대화는 이 브라우저에 보관됩니다.'}</span><button type="submit" className="send-button" aria-label="보내기" disabled={busy}>{busy ? <span className="send-spinner" aria-hidden="true" /> : '➤'}</button></div></form>
         </div>
       </main>
 
