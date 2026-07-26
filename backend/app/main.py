@@ -1,31 +1,65 @@
+# API 서버·채팅·학습 도구
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
-import ast
 import logging
-import math
-import operator
-import re
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_openai import ChatOpenAI
 from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from openai import AsyncOpenAI
-from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .schemas import (
+    CodeSearchRequest,
+    GuestMessageCreate,
+    MessageCreate,
+    PreviewResponse,
+    QuizResponse,
+)
+from .database import (
+    connect_db as _connect_db,
+    create_session as _create_session,
+    hash_password as _hash_password,
+    init_db as _init_db,
+    utc_now,
+    verify_password as _verify_password,
+)
+from .utils import (
+    ALLOWED_DOCUMENT_EXTENSIONS,
+    MAX_FILE_SIZE,
+    calculate_expression as _calculate_expression,
+    ensure_within_directory as _ensure_within_directory,
+    sanitize_upload_filename as _sanitize_upload_filename,
+)
+from .services.ai import (
+    build_chat_chain as _build_chat_chain,
+    build_preview_chain as _build_preview_chain,
+    build_quiz_chain as _build_quiz_chain,
+)
+from .services.cache import ExpiringCache
+from .services.responses import normalize_preview_response, normalize_quiz_response
+from .routes.auth import build_auth_router
+from .routes.chats import build_chat_router
+from .routes.documents import build_documents_router
+from .routes.tools import build_tools_router
+from .routes.mistakes import build_mistakes_router
+from .routes.study import build_study_router
+
+MAX_HISTORY_MESSAGES = 12
+MAX_HISTORY_CHARS = 12_000
+SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
+# 메모리 캐시
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -33,12 +67,17 @@ DB_PATH = BASE_DIR / "data" / "study_helper.db"
 UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 CHROMA_DIR = BASE_DIR / "data" / "chroma"
 logger = logging.getLogger(__name__)
+PREVIEW_CACHE = ExpiringCache[PreviewResponse]()
+QUIZ_CACHE = ExpiringCache[QuizResponse]()
+
+
+# 예습·퀴즈 캐시 키
+def cache_key(*parts: str) -> str:
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
 class Settings(BaseSettings):
-    # Resolve the environment file from the backend project directory rather
-    # than the process working directory.  This keeps the API key available
-    # when Uvicorn is launched by a desktop task runner or another directory.
+    # 백엔드 기준 환경 파일
     model_config = SettingsConfigDict(env_file=BASE_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
 
     openai_api_key: str | None = None
@@ -49,21 +88,14 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-CHAT_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "당신은 한국어로 답변하는 친절한 AI 수업 도우미입니다. "
-            "학생의 질문을 정확하고 이해하기 쉽게 설명하고, 필요한 경우 짧은 예시와 단계별 풀이를 제공합니다. "
-            "확실하지 않은 내용은 추측하지 말고 모른다고 말합니다. "
-            "참고 자료가 제공되면 자료를 우선 근거로 사용하고, 자료에 없는 내용은 자료에 없다고 밝혀주세요.",
-        ),
-        MessagesPlaceholder(variable_name="history"),
-        ("human", "참고 자료:\n{context}\n\n질문:\n{input}"),
-    ]
-)
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    # 서버 시작·종료
+    init_db()
+    yield
 
-app = FastAPI(title="스터디메이트 API", version="0.2.0")
+
+app = FastAPI(title="스터디메이트 API", version="0.2.0", lifespan=lifespan)
 
 def parse_cors_origins(value: str) -> list[str]:
     origins = [origin.strip().rstrip("/") for origin in value.split(",") if origin.strip()]
@@ -79,130 +111,13 @@ app.add_middleware(
 )
 
 
-class Credentials(BaseModel):
-    username: str = Field(min_length=3, max_length=30, pattern=r"^[\w가-힣.-]+$")
-    password: str = Field(min_length=6, max_length=128)
-
-
-class ChatCreate(BaseModel):
-    title: str | None = Field(default=None, max_length=80)
-    kind: str = Field(default="chat", pattern=r"^(chat|preview|review|quiz|mistakes)$")
-
-
-class ChatRename(BaseModel):
-    title: str = Field(min_length=1, max_length=80)
-
-
-class MessageCreate(BaseModel):
-    content: str = Field(min_length=1, max_length=20_000)
-
-
-class HistoryMessage(BaseModel):
-    role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=20_000)
-
-
-class GuestMessageCreate(BaseModel):
-    content: str = Field(min_length=1, max_length=20_000)
-    history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
-
-
-class CodeSearchRequest(BaseModel):
-    query: str = Field(min_length=1, max_length=500)
-
-
-class QuizRequest(BaseModel):
-    topic: str = Field(min_length=1, max_length=500)
-    count: int = Field(default=5, ge=1, le=10)
-    context: str = Field(default="", max_length=20_000)
-
-
-class QuizQuestion(BaseModel):
-    question: str
-    options: list[str] = Field(min_length=4, max_length=4)
-    answer_index: int = Field(ge=0, le=3)
-    explanation: str
-
-
-class QuizResponse(BaseModel):
-    title: str
-    questions: list[QuizQuestion]
-
-
-class PreviewRequest(BaseModel):
-    topic: str = Field(min_length=1, max_length=500)
-    level: str = Field(default="초급", max_length=50)
-
-
-class PreviewResponse(BaseModel):
-    title: str
-    overview: str
-    prerequisites: list[str] = Field(min_length=1, max_length=8)
-    key_points: list[str] = Field(min_length=1, max_length=8)
-    study_plan: list[str] = Field(min_length=1, max_length=8)
-
-
-class WebSearchRequest(BaseModel):
-    query: str = Field(min_length=2, max_length=500)
-
-
-class WebSource(BaseModel):
-    title: str
-    url: str
-
-
-class WebSearchResponse(BaseModel):
-    answer: str
-    sources: list[WebSource] = Field(default_factory=list, max_length=20)
-
-
-class CalculatorRequest(BaseModel):
-    expression: str = Field(min_length=1, max_length=200)
-
-
-class CalculatorResponse(BaseModel):
-    expression: str
-    result: str
-
-
-class MistakeCreate(BaseModel):
-    topic: str = Field(min_length=1, max_length=500)
-    question: str = Field(min_length=1, max_length=5_000)
-    user_answer: str = Field(min_length=1, max_length=1_000)
-    correct_answer: str = Field(min_length=1, max_length=1_000)
-    explanation: str = Field(min_length=1, max_length=5_000)
-
-
-ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md", ".py"}
-MAX_FILE_SIZE = 10 * 1024 * 1024
-MAX_FILENAME_LENGTH = 120
-
 
 def sanitize_upload_filename(filename: str | None) -> str:
-    candidate = Path((filename or "").replace("\\", "/")).name
-    if not candidate or candidate in {".", ".."}:
-        raise HTTPException(status_code=400, detail="파일 이름을 확인해 주세요.")
-    if len(candidate) > MAX_FILENAME_LENGTH:
-        raise HTTPException(status_code=400, detail="파일 이름은 120자 이하로 입력해 주세요.")
-    if any(ord(character) < 32 for character in candidate):
-        raise HTTPException(status_code=400, detail="파일 이름에 사용할 수 없는 문자가 있습니다.")
-
-    extension = Path(candidate).suffix.lower()
-    if extension not in ALLOWED_DOCUMENT_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="PDF, TXT, MD, PY 파일만 업로드할 수 있습니다.")
-
-    safe_name = re.sub(r"[^0-9A-Za-z가-힣._() -]", "_", candidate).strip(" .")
-    if not safe_name or safe_name in {".", ".."} or Path(safe_name).suffix.lower() != extension:
-        raise HTTPException(status_code=400, detail="파일 이름을 확인해 주세요.")
-    return safe_name
+    return _sanitize_upload_filename(filename)
 
 
 def ensure_within_directory(path: Path, directory: Path) -> Path:
-    resolved_path = path.resolve()
-    resolved_directory = directory.resolve()
-    if resolved_path.parent != resolved_directory:
-        raise HTTPException(status_code=400, detail="파일 저장 경로가 올바르지 않습니다.")
-    return resolved_path
+    return _ensure_within_directory(path, directory)
 
 
 def message_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -217,12 +132,13 @@ def message_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 def get_review_chat(chat_id: int, user_id: int) -> sqlite3.Row:
     chat = get_owned_chat(chat_id, user_id)
-    if chat["kind"] != "review":
+    if chat["kind"] not in {"preview", "review", "quiz"}:
         raise HTTPException(status_code=400, detail="자료 검색은 복습방에서만 사용할 수 있습니다.")
     return chat
 
 
 def get_vector_store(user_id: int, chat_id: int) -> Chroma:
+    # 문서 벡터 저장소
     if not settings.openai_api_key:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY가 설정되지 않았습니다.")
     CHROMA_DIR.mkdir(parents=True, exist_ok=True)
@@ -238,6 +154,7 @@ def get_vector_store(user_id: int, chat_id: int) -> Chroma:
 
 
 def load_file_documents(path: Path):
+    # 파일 문서화
     if path.suffix.lower() == ".pdf":
         return PyPDFLoader(str(path)).load()
     return TextLoader(str(path), encoding="utf-8", autodetect_encoding=True).load()
@@ -302,65 +219,16 @@ def search_code_documents(user_id: int, chat_id: int, query: str) -> list[dict[s
     return results
 
 
-def build_chat_chain():
-    if not settings.openai_api_key:
-        raise HTTPException(status_code=503, detail="OPENAI_API_KEY가 설정되지 않았습니다.")
-    model = ChatOpenAI(
-        model=settings.openai_model,
-        api_key=settings.openai_api_key,
-        temperature=0.2,
-    )
-    return CHAT_PROMPT | model
+def build_chat_chain(mode: str = "chat"):
+    return _build_chat_chain(settings.openai_api_key, settings.openai_model, mode)
 
 
 def build_quiz_chain():
-    if not settings.openai_api_key:
-        raise HTTPException(status_code=503, detail="OPENAI_API_KEY가 설정되지 않았습니다.")
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            (
-                "system",
-                "당신은 한국어 교육용 퀴즈 출제자입니다. 학생이 이해했는지 확인할 수 있는 객관식 문제를 만드세요. "
-                "각 문제에는 서로 다른 선택지 4개, 정답 인덱스(0부터 시작), 짧은 해설을 포함해야 합니다. "
-                "참고 자료가 있으면 자료의 내용만 근거로 출제하세요.",
-            ),
-            (
-                "human",
-                "주제: {topic}\n문제 수: {count}\n참고 자료:\n{context}",
-            ),
-        ]
-    )
-    model = ChatOpenAI(
-        model=settings.openai_model,
-        api_key=settings.openai_api_key,
-        temperature=0.3,
-    )
-    return prompt | model.with_structured_output(QuizResponse)
+    return _build_quiz_chain(settings.openai_api_key, settings.openai_model, QuizResponse)
 
 
 def build_preview_chain():
-    if not settings.openai_api_key:
-        raise HTTPException(status_code=503, detail="OPENAI_API_KEY가 설정되지 않았습니다.")
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            (
-                "system",
-                "당신은 한국어로 설명하는 친절한 예습 코치입니다. 학생이 곧 배울 주제를 이해할 수 있도록 "
-                "개요, 선수지식, 핵심 개념, 추천 학습 순서를 구체적이고 짧게 작성하세요. "
-                "학생이 바로 따라 할 수 있는 순서로 작성하고, 모르는 내용은 추측하지 마세요.",
-            ),
-            (
-                "human",
-                "학습 주제: {topic}\n학생 수준: {level}",
-            ),
-        ]
-    )
-    model = ChatOpenAI(
-        model=settings.openai_model,
-        api_key=settings.openai_api_key,
-        temperature=0.3,
-    )
-    return prompt | model.with_structured_output(PreviewResponse)
+    return _build_preview_chain(settings.openai_api_key, settings.openai_model, PreviewResponse)
 
 
 def message_content(value: Any) -> str:
@@ -373,6 +241,26 @@ def message_content(value: Any) -> str:
 
 def sse_event(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def compact_history(history: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    # 대화 길이 축약
+    """Keep recent context bounded so long-running chats do not grow tokens forever."""
+    selected: list[tuple[str, str]] = []
+    total_chars = 0
+    for role, content in reversed(history):
+        text = str(content).strip()
+        if not text:
+            continue
+        remaining = MAX_HISTORY_CHARS - total_chars
+        if remaining <= 0:
+            break
+        text = text[-remaining:]
+        selected.append((role, text))
+        total_chars += len(text)
+        if len(selected) >= MAX_HISTORY_MESSAGES:
+            break
+    return list(reversed(selected))
 
 
 def extract_web_sources(response: Any) -> list[dict[str, str]]:
@@ -396,159 +284,54 @@ def extract_web_sources(response: Any) -> list[dict[str, str]]:
     return sources[:20]
 
 
-CALCULATOR_OPERATORS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-
-
-def evaluate_calculator_node(node: ast.AST) -> int | float:
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        return node.value
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        value = evaluate_calculator_node(node.operand)
-        return value if isinstance(node.op, ast.UAdd) else -value
-    if isinstance(node, ast.BinOp) and type(node.op) in CALCULATOR_OPERATORS:
-        left = evaluate_calculator_node(node.left)
-        right = evaluate_calculator_node(node.right)
-        if isinstance(node.op, ast.Pow) and abs(right) > 20:
-            raise ValueError("거듭제곱은 20 이하만 계산할 수 있습니다.")
-        return CALCULATOR_OPERATORS[type(node.op)](left, right)
-    raise ValueError("숫자와 +, -, *, /, //, %, ** 연산만 사용할 수 있습니다.")
-
-
 def calculate_expression(expression: str) -> str:
-    tree = ast.parse(expression.strip(), mode="eval")
-    value = evaluate_calculator_node(tree.body)
-    if not math.isfinite(float(value)):
-        raise ValueError("계산 결과가 너무 크거나 유효하지 않습니다.")
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return f"{value:.12g}"
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return _calculate_expression(expression)
 
 
 def connect_db() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    return _connect_db(DB_PATH)
 
 
 def init_db() -> None:
-    with connect_db() as connection:
-        connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS sessions (
-                token TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS chats (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                title TEXT NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'chat',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-                role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-                content TEXT NOT NULL,
-                sources_json TEXT,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS documents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-                filename TEXT NOT NULL,
-                stored_path TEXT NOT NULL,
-                chunk_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS mistakes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                topic TEXT NOT NULL,
-                question TEXT NOT NULL,
-                user_answer TEXT NOT NULL,
-                correct_answer TEXT NOT NULL,
-                explanation TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            """
-        )
-        try:
-            connection.execute("ALTER TABLE messages ADD COLUMN sources_json TEXT")
-        except sqlite3.OperationalError:
-            pass
+    _init_db(DB_PATH)
 
 
 def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
-    return f"{salt.hex()}${digest.hex()}"
+    return _hash_password(password)
 
 
 def verify_password(password: str, stored: str) -> bool:
-    try:
-        salt_hex, digest_hex = stored.split("$", 1)
-        expected = bytes.fromhex(digest_hex)
-        actual = hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
-        return hmac.compare_digest(actual, expected)
-    except (ValueError, TypeError):
-        return False
+    return _verify_password(password, stored)
 
 
 def create_session(connection: sqlite3.Connection, user_id: int) -> str:
-    token = secrets.token_urlsafe(32)
-    connection.execute(
-        "INSERT INTO sessions(token, user_id, created_at) VALUES (?, ?, ?)",
-        (token, user_id, utc_now()),
-    )
-    return token
+    return _create_session(connection, user_id)
 
 
 def get_current_user(authorization: str | None) -> sqlite3.Row:
+    # 인증 사용자 확인
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="로그인이 필요합니다.")
 
     token = authorization.removeprefix("Bearer ").strip()
+    issued_after = (datetime.now(timezone.utc) - timedelta(seconds=SESSION_TTL_SECONDS)).isoformat()
     with connect_db() as connection:
         user = connection.execute(
             """
             SELECT users.id, users.username
             FROM users JOIN sessions ON sessions.user_id = users.id
-            WHERE sessions.token = ?
+            WHERE sessions.token = ? AND sessions.created_at >= ?
             """,
-            (token,),
+            (token, issued_after),
         ).fetchone()
+        if user is None:
+            connection.execute("DELETE FROM sessions WHERE token = ?", (token,))
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="유효하지 않은 로그인입니다.")
     return user
+
+
+app.include_router(build_auth_router(connect_db, hash_password, verify_password, create_session, get_current_user, utc_now))
 
 
 def chat_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -593,144 +376,25 @@ def persist_chat_exchange(
     return {"user_message": message_to_dict(user_row), "assistant_message": message_to_dict(assistant_row)}
 
 
-@app.on_event("startup")
-def startup() -> None:
-    init_db()
-
-
 @app.get("/health")
 async def health() -> dict[str, str]:
+    # 상태 확인
     return {"status": "ok", "service": "study-helper-api"}
-
-
-@app.post("/tools/quiz", response_model=QuizResponse)
-async def generate_quiz(payload: QuizRequest) -> QuizResponse:
-    chain = build_quiz_chain()
-    result = await chain.ainvoke(
-        {"topic": payload.topic, "count": payload.count, "context": payload.context or "(참고 자료 없음)"}
-    )
-    return result
-
-
-@app.post("/chats/{chat_id}/quiz", response_model=QuizResponse)
-async def generate_review_quiz(
-    chat_id: int,
-    payload: QuizRequest,
-    authorization: str | None = Header(default=None),
-) -> QuizResponse:
-    user = get_current_user(authorization)
-    get_review_chat(chat_id, user["id"])
-    context, _ = retrieve_review_context(user["id"], chat_id, payload.topic.strip())
-    chain = build_quiz_chain()
-    result = await chain.ainvoke(
-        {
-            "topic": payload.topic,
-            "count": payload.count,
-            "context": context or payload.context or "(참고 자료 없음)",
-        }
-    )
-    return result
-
-
-@app.post("/tools/preview", response_model=PreviewResponse)
-async def generate_preview(payload: PreviewRequest) -> PreviewResponse:
-    chain = build_preview_chain()
-    result = await chain.ainvoke({"topic": payload.topic, "level": payload.level})
-    return result
-
-
-@app.post("/tools/web-search", response_model=WebSearchResponse)
-async def web_search(payload: WebSearchRequest) -> WebSearchResponse:
-    if not settings.openai_api_key:
-        raise HTTPException(status_code=503, detail="OPENAI_API_KEY가 설정되지 않았습니다.")
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
-    try:
-        response = await client.responses.create(
-            model=settings.openai_model,
-            tools=[{"type": "web_search"}],
-            input=(
-                "한국어로 답변하세요. 다음 학습 질문을 신뢰할 수 있는 최신 웹 자료를 참고해 "
-                "핵심만 설명하고, 답변에 사용한 출처를 남겨 주세요.\n\n질문: " + payload.query.strip()
-            ),
-        )
-    except Exception:
-        logger.exception("web search failed")
-        raise HTTPException(status_code=502, detail="웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
-    answer = (response.output_text or "").strip()
-    if not answer:
-        raise HTTPException(status_code=502, detail="웹 검색 결과가 비어 있습니다.")
-    return WebSearchResponse(answer=answer, sources=extract_web_sources(response))
-
-
-@app.post("/tools/calculator", response_model=CalculatorResponse)
-async def calculator(payload: CalculatorRequest) -> CalculatorResponse:
-    expression = payload.expression.strip()
-    try:
-        result = calculate_expression(expression)
-    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError):
-        raise HTTPException(status_code=400, detail="계산할 수 없는 수식입니다. 지원되는 연산자를 확인해 주세요.")
-    return CalculatorResponse(expression=expression, result=result)
-
-
-@app.get("/mistakes")
-async def list_mistakes(authorization: str | None = Header(default=None)) -> list[dict[str, Any]]:
-    user = get_current_user(authorization)
-    with connect_db() as connection:
-        rows = connection.execute(
-            "SELECT id, topic, question, user_answer, correct_answer, explanation, created_at "
-            "FROM mistakes WHERE user_id = ? ORDER BY id DESC",
-            (user["id"],),
-        ).fetchall()
-    return [dict(row) for row in rows]
-
-
-@app.post("/mistakes")
-async def create_mistake(payload: MistakeCreate, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    user = get_current_user(authorization)
-    with connect_db() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO mistakes(user_id, topic, question, user_answer, correct_answer, explanation, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user["id"],
-                payload.topic.strip(),
-                payload.question.strip(),
-                payload.user_answer.strip(),
-                payload.correct_answer.strip(),
-                payload.explanation.strip(),
-                utc_now(),
-            ),
-        )
-        row = connection.execute(
-            "SELECT id, topic, question, user_answer, correct_answer, explanation, created_at "
-            "FROM mistakes WHERE id = ?",
-            (cursor.lastrowid,),
-        ).fetchone()
-    return dict(row)
-
-
-@app.delete("/mistakes/{mistake_id}")
-async def delete_mistake(mistake_id: int, authorization: str | None = Header(default=None)) -> dict[str, bool]:
-    user = get_current_user(authorization)
-    with connect_db() as connection:
-        row = connection.execute(
-            "SELECT id FROM mistakes WHERE id = ? AND user_id = ?",
-            (mistake_id, user["id"]),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="오답노트를 찾을 수 없습니다.")
-        connection.execute("DELETE FROM mistakes WHERE id = ? AND user_id = ?", (mistake_id, user["id"]))
-    return {"ok": True}
 
 
 @app.post("/guest/message")
 async def guest_message(payload: GuestMessageCreate) -> dict[str, str]:
-    history = [("human" if item.role == "user" else "ai", item.content) for item in payload.history]
-    chain = build_chat_chain()
-    response = await chain.ainvoke({"history": history, "context": "", "input": payload.content})
-    content = message_content(response.content).strip()
+    # 비로그인 채팅
+    history = compact_history([("human" if item.role == "user" else "ai", item.content) for item in payload.history])
+    try:
+        chain = build_chat_chain(payload.mode)
+        response = await chain.ainvoke({"history": history, "context": "", "input": payload.content})
+        content = message_content(response.content).strip()
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("guest response failed")
+        raise HTTPException(status_code=502, detail="AI 응답을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.") from error
     if not content:
         raise HTTPException(status_code=502, detail="AI가 빈 답변을 반환했습니다.")
     return {"role": "assistant", "content": content}
@@ -738,8 +402,9 @@ async def guest_message(payload: GuestMessageCreate) -> dict[str, str]:
 
 @app.post("/guest/message/stream")
 async def guest_message_stream(payload: GuestMessageCreate) -> StreamingResponse:
-    history = [("human" if item.role == "user" else "ai", item.content) for item in payload.history]
-    chain = build_chat_chain()
+    # 비로그인 스트리밍
+    history = compact_history([("human" if item.role == "user" else "ai", item.content) for item in payload.history])
+    chain = build_chat_chain(payload.mode)
 
     async def event_stream():
         parts: list[str] = []
@@ -763,6 +428,7 @@ async def guest_message_stream(payload: GuestMessageCreate) -> StreamingResponse
 
 @app.post("/chats/{chat_id}/messages/stream")
 async def add_stream_message(chat_id: int, payload: MessageCreate, authorization: str | None = Header(default=None)) -> StreamingResponse:
+    # 로그인 스트리밍
     user = get_current_user(authorization)
     chat = get_owned_chat(chat_id, user["id"])
     with connect_db() as connection:
@@ -770,12 +436,12 @@ async def add_stream_message(chat_id: int, payload: MessageCreate, authorization
             "SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id",
             (chat_id,),
         ).fetchall()
-    history = [("human" if row["role"] == "user" else "ai", row["content"]) for row in previous_rows]
+    history = compact_history([("human" if row["role"] == "user" else "ai", row["content"]) for row in previous_rows])
     context = ""
     sources: list[dict[str, Any]] = []
-    if chat["kind"] == "review":
+    if chat["kind"] in {"preview", "review", "quiz"}:
         context, sources = retrieve_review_context(user["id"], chat_id, payload.content)
-    chain = build_chat_chain()
+    chain = build_chat_chain(chat["kind"])
 
     async def event_stream():
         parts: list[str] = []
@@ -798,73 +464,6 @@ async def add_stream_message(chat_id: int, payload: MessageCreate, authorization
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@app.post("/auth/signup")
-async def signup(payload: Credentials) -> dict[str, Any]:
-    with connect_db() as connection:
-        try:
-            cursor = connection.execute(
-                "INSERT INTO users(username, password_hash, created_at) VALUES (?, ?, ?)",
-                (payload.username, hash_password(payload.password), utc_now()),
-            )
-        except sqlite3.IntegrityError as error:
-            raise HTTPException(status_code=409, detail="이미 사용 중인 사용자명입니다.") from error
-        token = create_session(connection, cursor.lastrowid)
-    return {"token": token, "user": {"id": cursor.lastrowid, "username": payload.username}}
-
-
-@app.post("/auth/login")
-async def login(payload: Credentials) -> dict[str, Any]:
-    with connect_db() as connection:
-        user = connection.execute(
-            "SELECT id, username, password_hash FROM users WHERE username = ?",
-            (payload.username,),
-        ).fetchone()
-        if user is None or not verify_password(payload.password, user["password_hash"]):
-            raise HTTPException(status_code=401, detail="사용자명 또는 비밀번호가 올바르지 않습니다.")
-        token = create_session(connection, user["id"])
-    return {"token": token, "user": {"id": user["id"], "username": user["username"]}}
-
-
-@app.get("/auth/me")
-async def me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    user = get_current_user(authorization)
-    return {"id": user["id"], "username": user["username"]}
-
-
-@app.post("/auth/logout")
-async def logout(authorization: str | None = Header(default=None)) -> dict[str, bool]:
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.removeprefix("Bearer ").strip()
-        with connect_db() as connection:
-            connection.execute("DELETE FROM sessions WHERE token = ?", (token,))
-    return {"ok": True}
-
-
-@app.get("/chats")
-async def list_chats(authorization: str | None = Header(default=None)) -> list[dict[str, Any]]:
-    user = get_current_user(authorization)
-    with connect_db() as connection:
-        rows = connection.execute(
-            "SELECT * FROM chats WHERE user_id = ? ORDER BY updated_at DESC",
-            (user["id"],),
-        ).fetchall()
-    return [chat_to_dict(row) for row in rows]
-
-
-@app.post("/chats")
-async def create_chat(payload: ChatCreate, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    user = get_current_user(authorization)
-    now = utc_now()
-    title = payload.title or "새 채팅"
-    with connect_db() as connection:
-        cursor = connection.execute(
-            "INSERT INTO chats(user_id, title, kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (user["id"], title, payload.kind, now, now),
-        )
-        row = connection.execute("SELECT * FROM chats WHERE id = ?", (cursor.lastrowid,)).fetchone()
-    return chat_to_dict(row)
-
-
 def get_owned_chat(chat_id: int, user_id: int) -> sqlite3.Row:
     with connect_db() as connection:
         row = connection.execute(
@@ -876,57 +475,14 @@ def get_owned_chat(chat_id: int, user_id: int) -> sqlite3.Row:
     return row
 
 
-@app.patch("/chats/{chat_id}")
-async def rename_chat(chat_id: int, payload: ChatRename, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    user = get_current_user(authorization)
-    get_owned_chat(chat_id, user["id"])
-    with connect_db() as connection:
-        connection.execute(
-            "UPDATE chats SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-            (payload.title.strip(), utc_now(), chat_id, user["id"]),
-        )
-        row = connection.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
-    return chat_to_dict(row)
+app.include_router(build_chat_router(connect_db, get_current_user, get_owned_chat, chat_to_dict, utc_now))
+app.include_router(build_documents_router(connect_db, get_current_user, get_review_chat, get_vector_store, search_code_documents))
+app.include_router(build_tools_router(settings.openai_api_key, settings.openai_model, calculate_expression, extract_web_sources))
+app.include_router(build_mistakes_router(connect_db, get_current_user, utc_now))
+app.include_router(build_study_router(build_quiz_chain, build_preview_chain, normalize_quiz_response, normalize_preview_response, cache_key, QUIZ_CACHE, PREVIEW_CACHE, get_current_user, get_review_chat, retrieve_review_context))
 
 
-@app.delete("/chats/{chat_id}")
-async def delete_chat(chat_id: int, authorization: str | None = Header(default=None)) -> dict[str, bool]:
-    user = get_current_user(authorization)
-    get_owned_chat(chat_id, user["id"])
-    with connect_db() as connection:
-        connection.execute("DELETE FROM chats WHERE id = ? AND user_id = ?", (chat_id, user["id"]))
-    return {"ok": True}
-
-
-@app.get("/chats/{chat_id}/documents")
-async def list_documents(chat_id: int, authorization: str | None = Header(default=None)) -> list[dict[str, Any]]:
-    user = get_current_user(authorization)
-    get_review_chat(chat_id, user["id"])
-    with connect_db() as connection:
-        rows = connection.execute(
-            "SELECT id, filename, chunk_count, created_at FROM documents WHERE user_id = ? AND chat_id = ? ORDER BY id DESC",
-            (user["id"], chat_id),
-        ).fetchall()
-    return [dict(row) for row in rows]
-
-
-@app.get("/documents")
-async def list_all_documents(authorization: str | None = Header(default=None)) -> list[dict[str, Any]]:
-    user = get_current_user(authorization)
-    with connect_db() as connection:
-        rows = connection.execute(
-            """
-            SELECT documents.id, documents.chat_id, documents.filename, documents.chunk_count,
-                   documents.created_at, chats.title AS chat_title
-            FROM documents JOIN chats ON chats.id = documents.chat_id
-            WHERE documents.user_id = ?
-            ORDER BY documents.id DESC
-            """,
-            (user["id"],),
-        ).fetchall()
-    return [dict(row) for row in rows]
-
-
+# 자료 업로드
 @app.post("/chats/{chat_id}/documents")
 async def upload_documents(
     chat_id: int,
@@ -974,27 +530,22 @@ async def upload_documents(
             logger.exception("document processing failed: chat_id=%s filename=%s", chat_id, original_name)
             raise HTTPException(status_code=400, detail="파일 처리 중 오류가 발생했습니다. 파일 형식이나 내용을 확인해 주세요.")
 
-        with connect_db() as connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO documents(user_id, chat_id, filename, stored_path, chunk_count, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (user["id"], chat_id, original_name, str(stored_path), len(chunks), utc_now()),
-            )
+        try:
+            with connect_db() as connection:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO documents(user_id, chat_id, filename, stored_path, chunk_count, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (user["id"], chat_id, original_name, str(stored_path), len(chunks), utc_now()),
+                )
+        except Exception as error:
+            # DB 저장 실패 정리
+            stored_path.unlink(missing_ok=True)
+            logger.exception("document metadata save failed: chat_id=%s filename=%s", chat_id, original_name)
+            raise HTTPException(status_code=500, detail="업로드 정보 저장에 실패했습니다.") from error
         uploaded.append({"id": cursor.lastrowid, "filename": original_name, "chunk_count": len(chunks)})
     return uploaded
-
-
-@app.post("/chats/{chat_id}/code-search")
-async def code_search(
-    chat_id: int,
-    payload: CodeSearchRequest,
-    authorization: str | None = Header(default=None),
-) -> list[dict[str, Any]]:
-    user = get_current_user(authorization)
-    get_review_chat(chat_id, user["id"])
-    return search_code_documents(user["id"], chat_id, payload.query.strip())
 
 
 @app.get("/chats/{chat_id}/messages")
@@ -1019,14 +570,20 @@ async def add_message(chat_id: int, payload: MessageCreate, authorization: str |
             (chat_id,),
         ).fetchall()
 
-    history = [("human" if row["role"] == "user" else "ai", row["content"]) for row in previous_rows]
+    history = compact_history([("human" if row["role"] == "user" else "ai", row["content"]) for row in previous_rows])
     context = ""
     sources: list[dict[str, Any]] = []
-    if chat["kind"] == "review":
+    if chat["kind"] in {"preview", "review", "quiz"}:
         context, sources = retrieve_review_context(user["id"], chat_id, payload.content)
-    chain = build_chat_chain()
-    response = await chain.ainvoke({"history": history, "context": context, "input": payload.content})
-    assistant_content = message_content(response.content).strip()
+    try:
+        chain = build_chat_chain(chat["kind"])
+        response = await chain.ainvoke({"history": history, "context": context, "input": payload.content})
+        assistant_content = message_content(response.content).strip()
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("chat response failed: chat_id=%s", chat_id)
+        raise HTTPException(status_code=502, detail="AI 응답을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.") from error
     if not assistant_content:
         raise HTTPException(status_code=502, detail="AI가 빈 답변을 반환했습니다.")
 
